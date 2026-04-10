@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Infinity Zoom - Mobile Player</title>
+    <style>
+        body, html {
+            margin: 0; padding: 0; width: 100%; height: 100%;
+            background-color: #0f172a; overflow: hidden;
+            font-family: sans-serif; touch-action: none; /* තිරය හෙලවෙන එක සහ බ්‍රව්සර් සූම් එක නවත්තනවා */
+        }
+        
+        #canvas {
+            width: 100%; height: 100%; display: block;
+        }
+
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(15, 23, 42, 0.9);
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            z-index: 100; transition: opacity 0.3s;
+        }
+
+        .btn {
+            background-color: #4f46e5; color: white; border: none;
+            padding: 15px 30px; border-radius: 10px; font-size: 18px;
+            font-weight: bold; margin: 10px; cursor: pointer;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+        }
+
+        .btn:active { transform: scale(0.95); }
+
+        #load-status { color: #4ade80; margin-top: 15px; font-size: 16px; display: none; text-align: center; }
+        
+        .instructions {
+            color: #94a3b8; text-align: center; margin-top: 30px; font-size: 14px; line-height: 1.6;
+            background: rgba(0,0,0,0.5); padding: 15px; border-radius: 10px; width: 80%; max-width: 300px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <h2 style="color: white; margin-bottom: 30px;">📱 Mobile Viewer</h2>
+        
+        <label class="btn">
+            📂 Load JSON Project
+            <input type="file" id="json-upload" accept=".json" style="display: none;">
+        </label>
+        
+        <div id="load-status">Loading Images... Please wait.</div>
+        
+        <button id="start-btn" class="btn" style="background-color: #16a34a; display: none;">
+            ▶ Start (Hide Menu)
+        </button>
+
+        <div class="instructions">
+            <b>How to control:</b><br><br>
+            👆 <b>Swipe Up/Down:</b> Scroll to Zoom<br>
+            🤏 <b>Pinch:</b> Zoom in and out with 2 fingers<br>
+            📱 <b>Double Tap:</b> Show this menu again
+        </div>
+    </div>
+
+    <canvas id="canvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d', { alpha: false });
+        const uiLayer = document.getElementById('ui-layer');
+        const loadStatus = document.getElementById('load-status');
+        const startBtn = document.getElementById('start-btn');
+
+        let images = [];
+        let keyframes = [];
+        let view = { x: 0, y: 0, zoom: 1 };
+        let progress = 0; 
+
+        // Resize Canvas
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            render();
+        }
+        window.addEventListener('resize', resize);
+
+        // Math Helpers
+        function lerp(a, b, t) { return a + (b - a) * t; }
+
+        // --- JSON Loading Logic ---
+        document.getElementById('json-upload').addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            
+            loadStatus.style.display = 'block';
+            loadStatus.style.color = '#fbbf24';
+            loadStatus.textContent = 'Reading file...';
+            startBtn.style.display = 'none';
+
+            const reader = new FileReader();
+            reader.onload = (ev) => {
+                try {
+                    const data = JSON.parse(ev.target.result);
+                    keyframes = data.keyframes || [];
+                    images = [];
+                    
+                    let loadedCount = 0;
+                    const totalImages = data.images.length;
+
+                    if(totalImages === 0) {
+                        showReady();
+                        return;
+                    }
+
+                    loadStatus.innerHTML = `Loading images...<br>(0 / ${totalImages})`;
+
+                    data.images.forEach(imgData => {
+                        const el = new Image();
+                        el.onload = () => {
+                            loadedCount++;
+                            loadStatus.innerHTML = `Loading images...<br>(${loadedCount} / ${totalImages})`;
+                            if (loadedCount === totalImages) showReady();
+                        };
+                        el.src = imgData.src;
+                        images.push({ ...imgData, el: el });
+                    });
+
+                } catch (err) {
+                    loadStatus.style.color = '#ef4444';
+                    loadStatus.textContent = 'Error loading JSON!';
+                }
+            };
+            reader.readAsText(file);
+        });
+
+        function showReady() {
+            loadStatus.style.color = '#4ade80';
+            loadStatus.textContent = 'Project Ready!';
+            startBtn.style.display = 'block';
+            progress = 0;
+            updateViewFromProgress();
+            resize();
+        }
+
+        startBtn.addEventListener('click', () => {
+            uiLayer.style.display = 'none';
+        });
+
+        // --- Touch Gestures Logic ---
+        let lastY = 0;
+        let initialPinchDist = null;
+        let initialProgress = 0;
+        let lastTapTime = 0;
+
+        canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            if (e.touches.length === 1) {
+                lastY = e.touches[0].clientY;
+            } else if (e.touches.length === 2) {
+                // Pinch Start (ඇඟිලි දෙක තියද්දී පරතරය මනිනවා)
+                initialPinchDist = Math.hypot(
+                    e.touches[0].clientX - e.touches[1].clientX,
+                    e.touches[0].clientY - e.touches[1].clientY
+                );
+                initialProgress = progress;
+            }
+        }, { passive: false });
+
+        canvas.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            if (keyframes.length < 2) return;
+
+            if (e.touches.length === 1) {
+                // One finger swipe (Scroll)
+                const currentY = e.touches[0].clientY;
+                const deltaY = currentY - lastY;
+                lastY = currentY;
+                progress -= deltaY * (2.5 / window.innerHeight); 
+                
+            } else if (e.touches.length === 2 && initialPinchDist) {
+                // Two fingers Pinch (Zoom in / Zoom out)
+                const currentDist = Math.hypot(
+                    e.touches[0].clientX - e.touches[1].clientX,
+                    e.touches[0].clientY - e.touches[1].clientY
+                );
+                const scale = currentDist / initialPinchDist;
+                
+                // Pinch Sensitivity - 2.0x for smoother feeling
+                const progressDelta = Math.log2(scale) * 2.0; 
+                progress = initialProgress + progressDelta; 
+            }
+
+            updateViewFromProgress();
+        }, { passive: false });
+
+        canvas.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            // Double Tap to show Menu
+            if (e.touches.length === 0) {
+                const currentTime = new Date().getTime();
+                const tapLength = currentTime - lastTapTime;
+                if (tapLength < 300 && tapLength > 0) {
+                    uiLayer.style.display = 'flex'; 
+                }
+                lastTapTime = currentTime;
+            }
+            initialPinchDist = null;
+        }, { passive: false });
+
+
+        // --- Core Rendering Logic ---
+        function updateViewFromProgress() {
+            if (keyframes.length < 2) return;
+
+            if (progress < 0) progress = 0;
+            if (progress > keyframes.length - 1) progress = keyframes.length - 1;
+
+            let currentSegment = Math.floor(progress);
+            let t = progress - currentSegment;
+
+            if (currentSegment >= keyframes.length - 1) {
+                currentSegment = keyframes.length - 2;
+                t = 1;
+            }
+
+            const k1 = keyframes[currentSegment];
+            const k2 = keyframes[currentSegment + 1];
+
+            view.zoom = Math.exp(lerp(Math.log(k1.zoom), Math.log(k2.zoom), t));
+
+            let posT = t;
+            if (Math.abs(k1.zoom - k2.zoom) > 0.0001) {
+                const r1 = 1 / k1.zoom; const r2 = 1 / k2.zoom; const rCurrent = 1 / view.zoom;
+                posT = (rCurrent - r1) / (r2 - r1);
+                if (!isFinite(posT) || isNaN(posT)) posT = t;
+            }
+
+            view.x = lerp(k1.x, k2.x, posT);
+            view.y = lerp(k1.y, k2.y, posT);
+
+            render();
+        }
+
+        function render() {
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.fillStyle = '#111827'; 
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            const cx = canvas.width / 2;
+            const cy = canvas.height / 2;
+
+            images.forEach(img => {
+                const screenX = (img.x - view.x) * view.zoom + cx;
+                const screenY = (img.y - view.y) * view.zoom + cy;
+                const screenScale = img.scale * view.zoom;
+
+                const maxDim = Math.max(img.w, img.h) * screenScale;
+                if (maxDim < 0.5) return; 
+                if (screenX + maxDim < 0 || screenX - maxDim > canvas.width ||
+                    screenY + maxDim < 0 || screenY - maxDim > canvas.height) return;
+
+                ctx.save();
+                ctx.translate(screenX, screenY);
+                ctx.rotate(img.rotation);
+                ctx.scale(screenScale, screenScale);
+                try {
+                    if (img.el && img.el.width !== 0) {
+                        ctx.drawImage(img.el, -img.w/2, -img.h/2, img.w, img.h);
+                    }
+                } catch(e) {}
+                ctx.restore();
+            });
+        }
+
+        resize();
+    </script>
+</body>
+</html>
